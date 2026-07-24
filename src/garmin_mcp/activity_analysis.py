@@ -217,6 +217,14 @@ def _safe_avg(values: list) -> Optional[float]:
     return sum(vals) / len(vals)
 
 
+def _first_non_null(*values):
+    """Return the first value that is not None (unlike `or`, keeps 0)."""
+    for v in values:
+        if v is not None:
+            return v
+    return None
+
+
 def _safe_round(value, ndigits: int = 1) -> Optional[float]:
     if value is None:
         return None
@@ -1173,8 +1181,17 @@ def _parse_fit(fit_bytes: bytes, include_records: bool, min_duration_minutes: fl
                 "power_source": power_source,
                 "cadence_rpm": cadence,
                 "heart_rate_bpm": _get_field(message, "heart_rate"),
-                "speed_mps": _get_field(message, "speed"),
-                "altitude_m": _get_field(message, "altitude"),
+                # Modern Garmin devices (e.g. Fenix 6) write only the
+                # 32-bit enhanced_speed/enhanced_altitude record fields;
+                # the 16-bit speed/altitude fields are absent entirely.
+                "speed_mps": _first_non_null(
+                    _get_field(message, "enhanced_speed"),
+                    _get_field(message, "speed"),
+                ),
+                "altitude_m": _first_non_null(
+                    _get_field(message, "enhanced_altitude"),
+                    _get_field(message, "altitude"),
+                ),
                 "grade_pct": grade,
                 "temperature_c": _get_field(message, "temperature"),
                 "lat_deg": _semicircles_to_degrees(_get_field(message, "position_lat")),

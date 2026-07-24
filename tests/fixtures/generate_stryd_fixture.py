@@ -101,8 +101,9 @@ def build(out_path: str):
         rec.timestamp = ts
         rec.heart_rate = 115 + int(5 * math.sin(i / 30))
         rec.cadence = 75
-        rec.altitude = altitude
-        rec.speed = 2.2
+        # enhanced_* only, like a real Fenix 6 (no 16-bit speed/altitude fields)
+        rec.enhanced_altitude = altitude
+        rec.enhanced_speed = 2.2
         rec.developer_fields = dev_fields(power=150 + 10 * math.sin(i / 10), form_power=25, lss=8.5, air_power=2)
         records.append(rec)
         ts += 1000
@@ -134,8 +135,9 @@ def build(out_path: str):
             hr_base = 158  # HR drifted up for similar power -> decoupling
         rec.heart_rate = hr_base + int(4 * math.sin(i / 45))
         rec.cadence = 79
-        rec.altitude = altitude
-        rec.speed = 2.6
+        # enhanced_* only, like a real Fenix 6 (no 16-bit speed/altitude fields)
+        rec.enhanced_altitude = altitude
+        rec.enhanced_speed = 2.6
         power = 274 + 20 * math.sin(i / 8) + (10 if i % 37 == 0 else 0)
         rec.developer_fields = dev_fields(power=power, form_power=28, lss=9.0, air_power=3)
         records.append(rec)
