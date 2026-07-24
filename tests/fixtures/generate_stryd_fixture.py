@@ -25,6 +25,7 @@ from fit_tool.profile.messages.developer_data_id_message import DeveloperDataIdM
 from fit_tool.profile.messages.field_description_message import FieldDescriptionMessage
 from fit_tool.profile.messages.record_message import RecordMessage
 from fit_tool.profile.messages.lap_message import LapMessage
+from fit_tool.profile.messages.workout_step_message import WorkoutStepMessage
 from fit_tool.profile.messages.session_message import SessionMessage
 from fit_tool.profile.messages.event_message import EventMessage
 from fit_tool.profile.profile_type import FileType, Manufacturer, Event, EventType, Sport, Intensity
@@ -87,6 +88,17 @@ def build(out_path: str):
     ts = start_ms
     records = []
 
+    # Structured-workout steps. Like a real Fenix 6, laps carry only a
+    # wkt_step_index pointing here — their own 'intensity' field stays unset.
+    step_warmup = WorkoutStepMessage()
+    step_warmup.message_index = 0
+    step_warmup.intensity = Intensity.WARMUP
+    builder.add(step_warmup)
+    step_active = WorkoutStepMessage()
+    step_active.message_index = 1
+    step_active.intensity = Intensity.ACTIVE
+    builder.add(step_active)
+
     ev = EventMessage()
     ev.event = Event.TIMER
     ev.event_type = EventType.START
@@ -114,7 +126,7 @@ def build(out_path: str):
     lap1.total_elapsed_time = WARMUP_S
     lap1.total_timer_time = WARMUP_S
     lap1.total_distance = 660
-    lap1.intensity = Intensity.WARMUP
+    lap1.workout_step_index = 0
     builder.add_all(records)
     builder.add(lap1)
     records = []
@@ -149,7 +161,7 @@ def build(out_path: str):
     lap2.total_elapsed_time = ACTIVE_S
     lap2.total_timer_time = ACTIVE_S
     lap2.total_distance = 7100
-    lap2.intensity = Intensity.ACTIVE
+    lap2.workout_step_index = 1
     builder.add_all(records)
     builder.add(lap2)
 

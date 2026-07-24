@@ -1001,6 +1001,11 @@ def _parse_fit(fit_bytes: bytes, include_records: bool, min_duration_minutes: fl
     dev_field_name_by_key: Dict[str, str] = {}
     developer_fields_found: set = set()
 
+    # Structured-workout step intensities, keyed by step message_index.
+    # Devices like the Fenix 6 leave the lap 'intensity' field unset and
+    # instead point each lap at a workout step via 'wkt_step_index'.
+    step_intensity_by_index: Dict[int, str] = {}
+
     for message in fitfile.get_messages():
         msg_type = message.name
 
@@ -1047,6 +1052,12 @@ def _parse_fit(fit_bytes: bytes, include_records: bool, min_duration_minutes: fl
         # Developer field discovery (Stryd etc.) — must run before any
         # 'record' message that references these fields; see _STRYD_ALIAS_MAP.
         # ------------------------------------------------------------------
+        elif msg_type == "workout_step":
+            step_index = _get_field(message, "message_index")
+            step_intensity = _get_field(message, "intensity")
+            if step_index is not None and step_intensity is not None:
+                step_intensity_by_index[step_index] = str(step_intensity)
+
         elif msg_type == "field_description":
             field_name_raw = _get_field(message, "field_name")
             if field_name_raw:
@@ -1080,6 +1091,7 @@ def _parse_fit(fit_bytes: bytes, include_records: bool, min_duration_minutes: fl
                 "total_ascent_m": _get_field(message, "total_ascent"),
                 "total_descent_m": _get_field(message, "total_descent"),
                 "intensity": _get_field(message, "intensity"),
+                "wkt_step_index": _get_field(message, "wkt_step_index"),
             }
             balance_raw = _get_field(message, "avg_left_right_balance")
             left_pct = _decode_left_right_balance(balance_raw)
@@ -1256,6 +1268,15 @@ def _parse_fit(fit_bytes: bytes, include_records: bool, min_duration_minutes: fl
     avg_w = session.get("avg_power_w")
     if np_w and avg_w and avg_w > 0:
         session["variability_index"] = round(np_w / avg_w, 3)
+
+    # Derive lap intensity from the structured workout's steps when the lap
+    # message itself doesn't carry one (Fenix-class devices leave it unset).
+    if step_intensity_by_index:
+        for lap in laps:
+            if lap.get("intensity") is None and lap.get("wkt_step_index") is not None:
+                derived = step_intensity_by_index.get(lap["wkt_step_index"])
+                if derived is not None:
+                    lap["intensity"] = derived
 
     # Backfill session/lap power aggregates from per-second records when the
     # device didn't precompute them natively — i.e. running activities where
