@@ -53,6 +53,12 @@ async def shutdown_event():
 
 @app.get("/health")
 async def health():
+    """Liveness: is the MCP subprocess up?
+
+    Deliberately says nothing about Garmin auth. A pod whose tokens have expired
+    is broken but not stuck, and restarting it only re-runs the login that just
+    failed — see /healthz for the auth state, which is what readiness should use.
+    """
     global mcp_proxy_proc
     if mcp_proxy_proc is None or mcp_proxy_proc.poll() is not None:
         return JSONResponse(
@@ -60,6 +66,34 @@ async def health():
             content={"status": "error", "message": "garmin-mcp is not running"},
         )
     return {"status": "ok", "service": "garmin-mcp-shim"}
+
+
+@app.get("/healthz")
+async def healthz():
+    """Readiness: proxied from the MCP server, which reports its Garmin auth state.
+
+    Handled here rather than by the catch-all so that "upstream hasn't bound its
+    port yet" comes back as a 503 not-ready, instead of a 500 from an unhandled
+    connect error.
+    """
+    client = proxy_client
+    if client is None:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "starting", "message": "proxy not initialised"},
+        )
+    try:
+        resp = await client.get("/healthz")
+    except httpx.HTTPError as exc:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "starting", "message": f"garmin-mcp unreachable: {exc}"},
+        )
+    return Response(
+        content=resp.content,
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type"),
+    )
 
 
 @app.get("/.well-known/oauth-protected-resource")

@@ -407,9 +407,43 @@ GARMIN_MCP_TRANSPORT=streamable-http garmin-mcp
 When an HTTP transport is selected:
 
 - MCP clients connect to the **`/mcp`** path (e.g. `http://localhost:8000/mcp`).
-- A plain **`GET /healthz`** endpoint is exposed for liveness/readiness probes.
+- **`GET /healthz`** reports the Garmin auth state: `200` when the session is
+  authenticated, `503` when it is not, with a JSON body naming the token store
+  and the remedy. Use it as a **readiness** probe.
+- The container shim (`garmin_mcp.shim`) additionally serves **`GET /health`**,
+  which only asks whether the MCP process is up. Use it as a **liveness** probe.
+
+Keep those two apart. Restarting a server whose tokens have expired does not fix
+anything — it just re-runs the login that failed — so pointing liveness at the
+auth state turns a stale token into a crash loop, with a fresh login attempt
+against Garmin on every backoff.
 
 The server itself performs **no authentication** on the HTTP endpoint — put it behind a reverse proxy (nginx, Traefik, Authelia, etc.) if it is reachable beyond localhost.
+
+### Staying authenticated
+
+Garmin's DI access token lasts roughly a day and is renewed from a longer-lived
+refresh token. `garminconnect` performs that renewal on any request that finds
+the token near expiry, and rewrites the token store when it does — but only when
+a request is actually made. A server that sits idle therefore lets its access
+token lapse, and eventually its refresh token with it, at which point only an
+interactive `garmin-mcp-auth` run can recover it.
+
+To prevent that, the server makes one lightweight authenticated call per hour so
+the refresh chain keeps rolling however long it goes unused:
+
+- `GARMIN_KEEPALIVE_SECONDS`: seconds between keepalive calls (default `3600`)
+- `GARMIN_RETRY_MIN_SECONDS` / `GARMIN_RETRY_MAX_SECONDS`: backoff bounds for
+  re-attempting a failed login (defaults `60` and `1800`)
+- `GARMIN_ALLOW_PASSWORD_LOGIN`: whether a failed token login may fall back to
+  email+password. Defaults to **on for stdio and off for the HTTP transports** —
+  a headless deployment cannot answer an MFA prompt, so the fallback can only
+  fail there, and each attempt is another hit on Garmin's SSO endpoint.
+
+A failed login is never fatal: the server starts anyway, reports `503` on
+`/healthz`, returns an actionable error from every tool, and keeps retrying. That
+means running `garmin-mcp-auth` against the same token store recovers a running
+server on its own — no restart needed.
 
 ### Garmin Connect China (garmin.cn)
 

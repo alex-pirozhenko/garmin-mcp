@@ -1,6 +1,7 @@
 """Unit tests for _GarminProxy: runtime exception translation."""
 
 import pytest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from garminconnect import (
@@ -10,6 +11,11 @@ from garminconnect import (
 )
 
 from garmin_mcp import _GarminProxy
+
+
+def _session(client):
+    """Stand-in for _GarminSession: the proxy only reads ``.client``."""
+    return SimpleNamespace(client=client)
 
 
 class TestGarminProxy:
@@ -22,7 +28,7 @@ class TestGarminProxy:
                 getattr(client, name).side_effect = behaviour
             else:
                 getattr(client, name).return_value = behaviour
-        return _GarminProxy(client)
+        return _GarminProxy(_session(client))
 
     def test_successful_call_passes_through(self):
         proxy = self._proxy(get_full_name="Alice")
@@ -31,7 +37,7 @@ class TestGarminProxy:
     def test_non_callable_attribute_passes_through(self):
         client = Mock()
         client.some_attr = 42
-        proxy = _GarminProxy(client)
+        proxy = _GarminProxy(_session(client))
         assert proxy.some_attr == 42
 
     def test_auth_error_message_is_actionable(self):
@@ -57,6 +63,6 @@ class TestGarminProxy:
     def test_args_and_kwargs_forwarded_to_client(self):
         client = Mock()
         client.get_activities.return_value = []
-        proxy = _GarminProxy(client)
+        proxy = _GarminProxy(_session(client))
         proxy.get_activities(0, 10, activityType="running")
         client.get_activities.assert_called_once_with(0, 10, activityType="running")
