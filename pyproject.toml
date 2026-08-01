@@ -14,6 +14,13 @@ dependencies = [
     "requests==2.33.0",
     "mcp>=1.23.0,<2",
     "fitparse>=1.2.0",
+    # The HTTP shim (garmin_mcp.shim) serves the liveness/readiness endpoints in
+    # container deployments. These were installed ad-hoc and unpinned in the
+    # Dockerfile; declaring them here puts them in the lock file and lets CI test
+    # the shim like the rest of the package.
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.28.0",
 ]
 
 [project.scripts]

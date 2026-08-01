@@ -21,9 +21,9 @@ COPY pyproject.toml README.md ./
 # Copy the application source code (needed for editable install)
 COPY src/ ./src/
 
-# Install dependencies using uv
+# Install dependencies using uv. The shim's fastapi/uvicorn/httpx are declared in
+# pyproject.toml, so they come in here rather than as a separate unpinned install.
 RUN uv pip install -e .
-RUN uv pip install fastapi uvicorn httpx
 
 # Copy test files (optional, for testing in container)
 COPY tests/ ./tests/

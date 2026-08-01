@@ -2,9 +2,12 @@
 Modular MCP Server for Garmin Connect Data
 """
 
+import base64
+import json
 import os
 import sys
-import base64
+import threading
+import time
 
 import requests
 from mcp.server.fastmcp import FastMCP
@@ -86,6 +89,25 @@ tokenstore = os.getenv("GARMINTOKENS") or "~/.garminconnect"
 tokenstore_base64 = os.getenv("GARMINTOKENS_BASE64") or "~/.garminconnect_base64"
 is_cn = os.getenv("GARMIN_IS_CN", "false").lower() in ("true", "1", "yes")
 
+# How often the background thread touches Garmin to keep the token store alive.
+# garminconnect refreshes the DI token (and rewrites the token store) whenever a
+# request finds it within 15 minutes of expiry — but only when a request is
+# actually made. An idle server therefore lets a ~26h access token lapse, and
+# eventually the refresh token with it. One call an hour keeps the chain rolling
+# no matter how long the server sits unused.
+keepalive_interval = int(os.getenv("GARMIN_KEEPALIVE_SECONDS", "3600"))
+# Backoff bounds for re-attempting a failed login, so a broken token store
+# doesn't turn into a tight retry loop against Garmin.
+retry_min_interval = int(os.getenv("GARMIN_RETRY_MIN_SECONDS", "60"))
+retry_max_interval = int(os.getenv("GARMIN_RETRY_MAX_SECONDS", "1800"))
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("true", "1", "yes")
+
 
 # --- Tool filtering ---------------------------------------------------------
 # Optionally expose only a subset of tools, to reduce the context an LLM must
@@ -106,13 +128,147 @@ disabled_tools = _parse_tool_set(os.getenv("GARMIN_DISABLED_TOOLS"))
 _VALID_TRANSPORTS = ("stdio", "streamable-http", "sse")
 
 
+class _GarminSession:
+    """Owns the Garmin client and the background thread that keeps it usable.
+
+    The server must start and stay up even when Garmin auth is broken. Exiting
+    instead is what turned a stale token into the 2026-07-30 crash loop: the
+    process died, the container restarted, and every restart fired another
+    email+password login at Garmin's SSO endpoint — a loop that needed a human
+    with an MFA code to break.
+
+    So a failed login leaves ``client`` as None, tools return a clear error, and
+    the background thread keeps retrying on a backoff. A fresh ``garmin-mcp-auth``
+    run against the same token store recovers the server with no restart at all.
+    """
+
+    def __init__(self, email, password, allow_password_login):
+        self._email = email
+        self._password = password
+        self._allow_password_login = allow_password_login
+        self._lock = threading.Lock()
+        self.client = None
+        self.last_error = "no login attempted yet"
+        self.last_auth_ok = None
+
+    # --- state, as reported by /healthz --------------------------------------
+
+    def status(self) -> dict:
+        with self._lock:
+            client = self.client
+            last_auth_ok = self.last_auth_ok
+            last_error = self.last_error
+
+        state = {
+            "authenticated": client is not None,
+            "token_store": os.path.expanduser(tokenstore),
+        }
+        if client is None:
+            state["status"] = "unauthenticated"
+            state["error"] = last_error
+            state["remedy"] = (
+                f"Run 'garmin-mcp-auth' against {os.path.expanduser(tokenstore)}; "
+                "the server picks the new tokens up on its own."
+            )
+            return state
+
+        state["status"] = "ok"
+        expires_at = _di_token_expiry(client)
+        if expires_at is not None:
+            state["token_expires_at"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_at)
+            )
+            state["token_expires_in_seconds"] = int(expires_at - time.time())
+        if last_auth_ok is not None:
+            state["seconds_since_auth_ok"] = int(time.time() - last_auth_ok)
+        return state
+
+    # --- keeping the session alive -------------------------------------------
+
+    def login(self) -> bool:
+        """Attempt a login. Returns True if the session is now usable."""
+        client = init_api(
+            self._email,
+            self._password,
+            allow_password_login=self._allow_password_login,
+        )
+        with self._lock:
+            self.client = client
+            if client is not None:
+                self.last_auth_ok = time.time()
+                self.last_error = ""
+            else:
+                self.last_error = "login failed; see the server log for the reason"
+        return client is not None
+
+    def _keepalive(self) -> None:
+        """Make one authenticated call so the token store stays fresh.
+
+        Any request through garminconnect refreshes the DI token and rewrites the
+        token store when it is close to expiry, so a single cheap call is all it
+        takes. Losing auth here drops the client, which flips /healthz to 503 and
+        hands the retry loop back control.
+        """
+        with self._lock:
+            client = self.client
+        if client is None:
+            return
+        try:
+            client.client.connectapi("/userprofile-service/socialProfile")
+        except Exception as err:
+            print(
+                f"Garmin keepalive failed: {err}\n"
+                "Session dropped; the server will keep retrying the token login.",
+                file=sys.stderr,
+            )
+            with self._lock:
+                self.client = None
+                self.last_error = f"keepalive failed: {err}"
+            return
+        with self._lock:
+            self.last_auth_ok = time.time()
+
+    def _run(self) -> None:
+        backoff = retry_min_interval
+        while True:
+            with self._lock:
+                authenticated = self.client is not None
+            if authenticated:
+                time.sleep(keepalive_interval)
+                self._keepalive()
+                backoff = retry_min_interval
+            else:
+                time.sleep(backoff)
+                if not self.login():
+                    backoff = min(backoff * 2, retry_max_interval)
+
+    def start(self) -> None:
+        threading.Thread(target=self._run, name="garmin-auth", daemon=True).start()
+
+
+def _di_token_expiry(garmin) -> float | None:
+    """Unix expiry of the client's current DI access token, if it has one."""
+    token = getattr(getattr(garmin, "client", None), "di_token", None)
+    if not token:
+        return None
+    try:
+        payload = str(token).split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(payload))["exp"])
+    except Exception:
+        return None
+
+
 class _GarminProxy:
-    """Wraps the Garmin client to translate known runtime exceptions into clear messages.
+    """Wraps the Garmin session to translate known runtime exceptions into clear messages.
 
     Without this, token expiry or rate-limiting during a tool call surfaces raw
     library tracebacks to the MCP client. The proxy intercepts each attribute
     access and, if the result is callable, wraps the call so that known Garmin
     exceptions become user-friendly strings rather than server errors.
+
+    It resolves the client on every access rather than capturing it once, because
+    the session can be unauthenticated at startup and recover later.
     """
 
     _MESSAGES = {
@@ -128,11 +284,19 @@ class _GarminProxy:
         ),
     }
 
-    def __init__(self, client):
-        self._client = client
+    def __init__(self, session):
+        self._session = session
 
     def __getattr__(self, name):
-        attr = getattr(self._client, name)
+        client = self._session.client
+        if client is None:
+            raise GarminConnectAuthenticationError(
+                "Garmin Connect is not authenticated. Run 'garmin-mcp-auth' to "
+                f"write fresh tokens to {os.path.expanduser(tokenstore)}; the "
+                "server picks them up without a restart."
+            )
+
+        attr = getattr(client, name)
         if not callable(attr):
             return attr
 
@@ -208,8 +372,17 @@ class _ToolFilter:
 # ---------------------------------------------------------------------------
 
 
-def init_api(email, password):
-    """Initialize Garmin API with your credentials."""
+def init_api(email, password, allow_password_login=True):
+    """Initialize Garmin API, preferring the stored tokens.
+
+    Args:
+        email, password: credentials, used only for a password login.
+        allow_password_login: when False, a failed token login returns None
+            instead of falling back to email+password. Headless deployments set
+            this: they cannot answer an MFA prompt, so the fallback can only
+            fail, and each failed attempt is another hit on Garmin's SSO
+            endpoint. ``garmin-mcp-auth`` is the one place a password is typed.
+    """
     import io
 
     try:
@@ -237,8 +410,18 @@ def init_api(email, password):
         finally:
             sys.stderr = old_stderr
 
-    except (FileNotFoundError, GarminConnectConnectionError, GarminConnectTooManyRequestsError, GarminConnectAuthenticationError):
+    except (FileNotFoundError, GarminConnectConnectionError, GarminConnectTooManyRequestsError, GarminConnectAuthenticationError) as err:
         # Session is expired. You'll need to log in again
+
+        if not allow_password_login:
+            print(
+                f"Could not log in with the tokens in '{tokenstore}': {err}\n"
+                "Password login is disabled, so no credential login will be attempted.\n"
+                "Run 'garmin-mcp-auth' to write fresh tokens to that path; the server\n"
+                "retries on its own and needs no restart.\n",
+                file=sys.stderr,
+            )
+            return None
 
         # Check if we're in a non-interactive environment without credentials
         if not is_interactive_terminal() and (not email or not password):
@@ -355,16 +538,29 @@ def main():
         print(str(exc), file=sys.stderr)
         sys.exit(1)
 
-    # Initialize Garmin client
-    garmin_client = init_api(email, password)
-    if not garmin_client:
-        print("Failed to initialize Garmin Connect client. Exiting.", file=sys.stderr)
-        return
+    # Initialize the Garmin session. Over stdio a password login is a reasonable
+    # last resort — there is a human at the terminal to answer MFA. Over HTTP
+    # there is not, so the token store is the only way in unless explicitly
+    # overridden with GARMIN_ALLOW_PASSWORD_LOGIN.
+    allow_password_login = _env_flag(
+        "GARMIN_ALLOW_PASSWORD_LOGIN", transport == "stdio"
+    )
+    session = _GarminSession(email, password, allow_password_login)
+    if session.login():
+        print("Garmin Connect client initialized successfully.", file=sys.stderr)
+    else:
+        # Deliberately not fatal. Exiting here restarts the container, and each
+        # restart re-runs the login that just failed; serving unauthenticated
+        # keeps the failure visible on /healthz without hammering Garmin.
+        print(
+            "Garmin Connect is not authenticated; serving anyway.\n"
+            "Tools will report the auth failure and the server keeps retrying.",
+            file=sys.stderr,
+        )
+    session.start()
 
-    print("Garmin Connect client initialized successfully.", file=sys.stderr)
-
-    # Wrap client so runtime auth/rate-limit errors surface as clear messages
-    garmin_client = _GarminProxy(garmin_client)
+    # Wrap the session so runtime auth/rate-limit errors surface as clear messages
+    garmin_client = _GarminProxy(session)
 
     # Configure all modules with the Garmin client
     activity_management.configure(garmin_client)
@@ -420,15 +616,23 @@ def main():
             file=sys.stderr,
         )
 
-    # When serving over HTTP, expose a plain health endpoint for k8s probes.
-    # The MCP endpoint itself requires a handshake and isn't probe-friendly.
+    # When serving over HTTP, expose a readiness endpoint for k8s probes. The MCP
+    # endpoint itself requires a handshake and isn't probe-friendly.
+    #
+    # This reports *auth*, not liveness: 503 while the session is unauthenticated,
+    # so k8s stops routing to a server that can't serve. Liveness belongs on the
+    # shim's /health, which only asks whether the process is up — tying liveness
+    # to auth is what makes a dead token restart the container forever.
     if transport != "stdio":
         from starlette.requests import Request
-        from starlette.responses import PlainTextResponse
+        from starlette.responses import JSONResponse
 
         @fastmcp.custom_route("/healthz", methods=["GET"])
-        async def healthz(_request: "Request") -> "PlainTextResponse":
-            return PlainTextResponse("ok")
+        async def healthz(_request: "Request") -> "JSONResponse":
+            state = session.status()
+            return JSONResponse(
+                state, status_code=200 if state["authenticated"] else 503
+            )
 
         print(
             f"Serving MCP over {transport} on {http_host}:{http_port}",
