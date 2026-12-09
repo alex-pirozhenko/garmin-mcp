@@ -4,7 +4,11 @@ import os
 import pytest
 from unittest.mock import patch
 
-from garmin_mcp import _parse_transport_config, _VALID_TRANSPORTS
+from garmin_mcp import (
+    _parse_transport_config,
+    _stateless_http_enabled,
+    _VALID_TRANSPORTS,
+)
 
 
 class TestParseTransportConfig:
@@ -55,3 +59,28 @@ class TestParseTransportConfig:
         with patch.dict(os.environ, {"GARMIN_MCP_PORT": "not-a-number"}):
             with pytest.raises(ValueError):
                 _parse_transport_config()
+
+
+class TestStatelessHttpEnabled:
+    """Tests for _stateless_http_enabled."""
+
+    def test_defaults_true_for_streamable_http(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GARMIN_MCP_STATELESS_HTTP", None)
+            assert _stateless_http_enabled("streamable-http") is True
+
+    @pytest.mark.parametrize("transport", ["stdio", "sse"])
+    def test_defaults_false_for_non_streamable_transports(self, transport):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GARMIN_MCP_STATELESS_HTTP", None)
+            assert _stateless_http_enabled(transport) is False
+
+    @pytest.mark.parametrize("value", ["false", "0", "no"])
+    def test_can_be_disabled_explicitly_for_streamable_http(self, value):
+        with patch.dict(os.environ, {"GARMIN_MCP_STATELESS_HTTP": value}):
+            assert _stateless_http_enabled("streamable-http") is False
+
+    @pytest.mark.parametrize("value", ["true", "1", "yes"])
+    def test_can_be_enabled_explicitly(self, value):
+        with patch.dict(os.environ, {"GARMIN_MCP_STATELESS_HTTP": value}):
+            assert _stateless_http_enabled("stdio") is True
