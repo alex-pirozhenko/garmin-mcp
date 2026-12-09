@@ -312,6 +312,18 @@ class _GarminProxy:
         return _call
 
 
+def _stateless_http_enabled(transport: str) -> bool:
+    """Return whether Streamable HTTP should run statelessly.
+
+    Defaults to True for `streamable-http` so FastMCP does not hold unbounded
+    in-memory StreamableHTTP sessions (the mcp SDK leaves
+    `session_idle_timeout=None` by default, leaking every unclosed client
+    session until OOM). Set GARMIN_MCP_STATELESS_HTTP=false to opt back into
+    stateful sessions.
+    """
+    return _env_flag("GARMIN_MCP_STATELESS_HTTP", transport == "streamable-http")
+
+
 def _parse_transport_config() -> tuple[str, str, int]:
     """Read and validate HTTP transport env vars. Raises ValueError on bad input."""
     transport = os.getenv("GARMIN_MCP_TRANSPORT", "stdio").strip().lower()
@@ -580,8 +592,14 @@ def main():
     activity_analysis.configure(garmin_client)
 
     # Create the MCP app, wrapped so the env-var filter can drop tools.
-    # host/port only matter for the HTTP transports; stdio ignores them.
-    fastmcp = FastMCP("Garmin Connect v1.0", host=http_host, port=http_port)
+    # host/port/stateless_http only matter for the HTTP transports; stdio ignores them.
+    stateless_http = _stateless_http_enabled(transport)
+    fastmcp = FastMCP(
+        "Garmin Connect v1.0",
+        host=http_host,
+        port=http_port,
+        stateless_http=stateless_http,
+    )
     app = _ToolFilter(fastmcp, enabled_tools, disabled_tools)
     if enabled_tools:
         print(f"Tool filter: allowlist of {len(enabled_tools)} tool(s).", file=sys.stderr)
